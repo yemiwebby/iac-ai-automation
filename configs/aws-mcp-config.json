@@ -1,0 +1,14 @@
+{
+  "server_name": "aws-terraform-mcp",
+  "server_url": "https://awslabs.github.io/mcp/servers/terraform-mcp-server/",
+  "description": "AWS Terraform best practices and module analysis",
+  "capabilities": [
+    "terraform_validation",
+    "aws_best_practices",
+    "module_analysis",
+    "security_recommendations",
+    "cost_optimization"
+  ],
+  "provider": "aws",
+  "documentation_sources": ["aws_provider_docs", "terraform_aws_modules", "aws_well_architected"]
+}

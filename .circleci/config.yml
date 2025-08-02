@@ -1,0 +1,338 @@
+version: 2.1
+
+orbs:
+  terraform: circleci/terraform@3.2.1
+  aws-cli: circleci/aws-cli@4.0.0
+  slack: circleci/slack@4.12.1
+
+parameters:
+  environment:
+    type: enum
+    enum: ["dev", "staging", "prod"]
+    default: "dev"
+
+workflows:
+  ai-generated-infrastructure:
+    jobs:
+      - validate-terraform:
+          filters:
+            branches:
+              ignore: main
+      - security-scan:
+          requires:
+            - validate-terraform
+      - cost-analysis:
+          requires:
+            - validate-terraform
+      - plan-infrastructure:
+          requires:
+            - security-scan
+            - cost-analysis
+          context: aws-dev
+      - hold-for-approval:
+          type: approval
+          requires:
+            - plan-infrastructure
+          filters:
+            branches:
+              only: /^feature\/.*/
+      - apply-infrastructure:
+          requires:
+            - hold-for-approval
+          context: aws-dev
+          filters:
+            branches:
+              only: /^feature\/.*/
+      - notify-success:
+          requires:
+            - apply-infrastructure
+
+  production-deployment:
+    when:
+      equal: [<< pipeline.parameters.environment >>, "prod"]
+    jobs:
+      - validate-terraform
+      - security-scan:
+          requires:
+            - validate-terraform
+      - cost-analysis:
+          requires:
+            - validate-terraform
+      - plan-infrastructure:
+          requires:
+            - security-scan
+            - cost-analysis
+          context: aws-prod
+      - manual-approval:
+          type: approval
+          requires:
+            - plan-infrastructure
+      - apply-infrastructure:
+          requires:
+            - manual-approval
+          context: aws-prod
+      - notify-production-deploy:
+          requires:
+            - apply-infrastructure
+
+jobs:
+  validate-terraform:
+    docker:
+      - image: hashicorp/terraform:1.5
+    steps:
+      - checkout
+      - run:
+          name: Terraform Format Check
+          command: |
+            cd terraform
+            terraform fmt -check -recursive
+      - run:
+          name: Terraform Validation
+          command: |
+            cd terraform
+            terraform init -backend=false
+            terraform validate
+      - run:
+          name: Install and run tflint
+          command: |
+            curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+            cd terraform
+            tflint --init
+            tflint
+      - slack/notify:
+          channel: "#infrastructure-ai"
+          event: fail
+          template: basic_fail_1
+
+  security-scan:
+    docker:
+      - image: cimg/go:1.19
+    steps:
+      - checkout
+      - run:
+          name: Install tfsec
+          command: |
+            curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+      - run:
+          name: Run security scan
+          command: |
+            cd terraform
+            tfsec . --format json --out tfsec-results.json || true
+            tfsec . --format checkstyle --out tfsec-checkstyle.xml || true
+            echo "Security scan completed. Check artifacts for details."
+      - store_artifacts:
+          path: terraform/tfsec-results.json
+      - store_test_results:
+          path: terraform/tfsec-checkstyle.xml
+      - run:
+          name: Check for critical security issues
+          command: |
+            cd terraform
+            CRITICAL_COUNT=$(jq '[.results[]? | select(.severity=="CRITICAL")] | length' tfsec-results.json 2>/dev/null || echo "0")
+            echo "Critical security issues found: $CRITICAL_COUNT"
+            if [ "$CRITICAL_COUNT" -gt "0" ]; then
+              echo "❌ Critical security issues detected. Please review and fix."
+              exit 1
+            else
+              echo "✅ No critical security issues found."
+            fi
+      - slack/notify:
+          channel: "#infrastructure-ai"
+          event: fail
+          custom: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "🚨 *Security scan failed* for AI-generated infrastructure changes in `$CIRCLE_PROJECT_REPONAME`"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n$CIRCLE_BRANCH"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Author:*\n$CIRCLE_USERNAME"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  cost-analysis:
+    docker:
+      - image: cimg/node:18.17
+    steps:
+      - checkout
+      - run:
+          name: Install Infracost
+          command: |
+            curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+      - run:
+          name: Generate cost estimate
+          command: |
+            cd terraform
+            infracost breakdown --path . --format json --out-file infracost.json
+            infracost breakdown --path . --format table --out-file cost-summary.txt
+
+            # Extract monthly cost
+            MONTHLY_COST=$(jq -r '.totalMonthlyCost' infracost.json 2>/dev/null || echo "unknown")
+            echo "Estimated monthly cost: \$${MONTHLY_COST}"
+
+            # Check if cost exceeds threshold
+            if [ "$MONTHLY_COST" != "unknown" ] && [ "$MONTHLY_COST" != "null" ]; then
+              COST_THRESHOLD=100
+              if (( $(echo "$MONTHLY_COST > $COST_THRESHOLD" | bc -l) )); then
+                echo "⚠️ Monthly cost (\$${MONTHLY_COST}) exceeds threshold (\$${COST_THRESHOLD})"
+                echo "COST_WARNING=true" >> $BASH_ENV
+              else
+                echo "✅ Monthly cost (\$${MONTHLY_COST}) is within threshold"
+              fi
+            fi
+      - store_artifacts:
+          path: terraform/infracost.json
+      - store_artifacts:
+          path: terraform/cost-summary.txt
+      - slack/notify:
+          channel: "#infrastructure-ai"
+          event: always
+          custom: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "💰 *Cost Analysis Complete* for AI-generated changes\n*Branch:* $CIRCLE_BRANCH"
+                  }
+                },
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "Check artifacts for detailed cost breakdown"
+                  }
+                }
+              ]
+            }
+
+  plan-infrastructure:
+    executor: terraform/default
+    steps:
+      - checkout
+      - aws-cli/setup
+      - terraform/init:
+          path: terraform
+      - terraform/plan:
+          path: terraform
+      - store_artifacts:
+          path: terraform/terraform.tfplan
+      - run:
+          name: Format plan output
+          command: |
+            cd terraform
+            terraform show -no-color terraform.tfplan > plan-output.txt
+      - store_artifacts:
+          path: terraform/plan-output.txt
+
+  apply-infrastructure:
+    executor: terraform/default
+    steps:
+      - checkout
+      - aws-cli/setup
+      - terraform/init:
+          path: terraform
+      - terraform/apply:
+          path: terraform
+      - run:
+          name: Capture apply output
+          command: |
+            echo "Infrastructure applied successfully at $(date)" > apply-summary.txt
+            echo "Branch: $CIRCLE_BRANCH" >> apply-summary.txt
+            echo "Commit: $CIRCLE_SHA1" >> apply-summary.txt
+      - store_artifacts:
+          path: apply-summary.txt
+
+  notify-success:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - slack/notify:
+          channel: "#infrastructure-ai"
+          event: always
+          custom: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "🚀 *AI-Generated Infrastructure Successfully Deployed*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Repository:*\n$CIRCLE_PROJECT_REPONAME"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n$CIRCLE_BRANCH"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Environment:*\nDevelopment"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Build:*\n<$CIRCLE_BUILD_URL|#$CIRCLE_BUILD_NUM>"
+                    }
+                  ]
+                }
+              ]
+            }
+
+  notify-production-deploy:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - slack/notify:
+          channel: "#infrastructure-ai"
+          event: always
+          custom: |
+            {
+              "blocks": [
+                {
+                  "type": "section",
+                  "text": {
+                    "type": "mrkdwn",
+                    "text": "🎯 *PRODUCTION: AI-Generated Infrastructure Deployed*"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Repository:*\n$CIRCLE_PROJECT_REPONAME"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Environment:*\n🔴 PRODUCTION"
+                    },
+                    {
+                      "type": "mrkdwn", 
+                      "text": "*Build:*\n<$CIRCLE_BUILD_URL|#$CIRCLE_BUILD_NUM>"
+                    }
+                  ]
+                }
+              ]
+            }
